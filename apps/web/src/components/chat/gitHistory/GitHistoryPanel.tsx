@@ -49,24 +49,28 @@ import { GitDeleteStashDialog } from "./GitDeleteStashDialog";
 import { GitStashDialog, type GitStashScope } from "./GitStashDialog";
 import { useGitCommitActions } from "./useGitCommitActions";
 import {
+  GIT_COMMIT_DOT_RADIUS_CHECKED_OUT,
+  GIT_GRAPH_ROW_INSET_PX,
   GIT_HISTORY_DAY_ROW_HEIGHT,
+  GIT_WORKING_TREE_DOT_RADIUS,
   GitCommitFlatRow,
   GitDayHeaderRow,
   GitGraphCommitRow,
   GitStashRow,
   GitWorkingTreeRow,
+  WORKING_TREE_DASH,
   gitGraphColumnWidth,
+  laneCenter,
 } from "./GitGraphRow";
 import { GitWorkingTreeDetail } from "./GitWorkingTreeDetail";
 import { GitHistoryToolbar, type GitWorktreeOption } from "./GitHistoryToolbar";
-import { branchColorsFromLayout } from "./gitBranchColors";
-import {
-  GIT_HISTORY_BRANCH_BUDGET,
-  computeDefaultBranchSelection,
-  defaultBranchNamesFor,
-} from "./gitHistorySelection";
+import { branchColorsFromLayout, gitGraphLaneColor } from "./gitBranchColors";
+import { GIT_HISTORY_BRANCH_BUDGET } from "./gitHistorySelection";
+import { buildBranchEntries } from "./gitHistoryBranchEntries";
 import { useGitHistoryBranchSelection } from "./useGitHistoryBranchSelection";
+import { useGitHistoryBranchGrouping } from "./useGitHistoryBranchGrouping";
 import {
+  GIT_GRAPH_LANE_WIDTH,
   GIT_GRAPH_ROW_HEIGHT,
   layoutGitGraph,
   type GitGraphLane,
@@ -87,9 +91,8 @@ type GitHistoryEntry =
       firstSha: string;
       label: string;
       lanes: ReadonlyArray<GitGraphLane>;
-      workingTreeLink: { lane: number; color: number } | null;
     }
-  | { kind: "commit"; commit: GitHistoryCommit; workingTreeAbove: boolean };
+  | { kind: "commit"; commit: GitHistoryCommit };
 
 function historyEntryKey(entry: GitHistoryEntry): string {
   switch (entry.kind) {
@@ -153,6 +156,9 @@ export function GitHistoryPanel(props: {
   // Remote branches stay in the graph by default; turning them off keeps the walk to
   // local refs so a repository with hundreds of agent branches stays readable.
   const [showRemoteBranches, setShowRemoteBranches] = useState(true);
+  // The branch list groups unmerged rows first by default; the switch is global because it
+  // describes how the reader scans a list, not anything about this repository.
+  const [groupBranchMergeState, setGroupBranchMergeState] = useGitHistoryBranchGrouping();
   const worktreeOwnership = useStore(useMemo(() => createWorktreePathOwnershipSelector(), []));
   // Focus mode: the selected commit's details take the pane, and the list returns
   // when the reader collapses them again.
@@ -254,7 +260,7 @@ export function GitHistoryPanel(props: {
   }, [props.activeCwd]);
 
   const worktreesQuery = useQuery(serverWorktreesQueryOptions());
-  const branchesQuery = useQuery(gitBranchesQueryOptions(viewCwd));
+  const branchesQuery = useQuery(gitBranchesQueryOptions(viewCwd, { includeMergeState: true }));
   const localBranches = useMemo(
     () => (branchesQuery.data?.branches ?? []).filter((branch) => branch.isRemote !== true),
     [branchesQuery.data],
@@ -277,45 +283,28 @@ export function GitHistoryPanel(props: {
     () => branchesQuery.data?.branches.find((branch) => branch.isDefault)?.name ?? null,
     [branchesQuery.data],
   );
-  // The chip bar lists local branches, plus remote branches while the switch is on.
+  // The branch list shows local branches, plus remote branches while the switch is on.
   const candidateBranches = useMemo(
     () => [...localBranches, ...remoteBranches],
     [localBranches, remoteBranches],
   );
-  const candidateNames = useMemo(
-    () => candidateBranches.map((branch) => branch.name),
-    [candidateBranches],
-  );
+  // One row per local branch plus one per remote-only ref. A local branch and its
+  // same-named remotes are one row and walk together, so `main` is listed once while the
+  // graph still shows the remote-only commits.
+  const branchEntries = useMemo(() => buildBranchEntries(candidateBranches), [candidateBranches]);
   // The selected refs are what the graph walks; `git log <refs...>` keeps every lane a
-  // chosen branch. The status read supplies the current branch's upstream, which the
+  // chosen row draws. The status read supplies the current branch's upstream, which the
   // default selection follows. The pane persists the selection per repository.
   const statusQuery = useQuery(gitStatusQueryOptions(viewCwd));
   const upstreamBranch = statusQuery.data?.upstreamBranch ?? null;
-  // Relevance order for the budget: the current branch and its upstream first, then the
-  // repository default, then every other candidate. A full selection drops from the end.
-  const relevanceOrder = useMemo(() => {
-    const candidateSet = new Set(candidateNames);
-    const ordered: string[] = [];
-    const push = (name: string | null) => {
-      if (name && candidateSet.has(name) && !ordered.includes(name)) ordered.push(name);
-    };
-    push(currentBranch);
-    push(upstreamBranch);
-    // `main`/`master` stays near the front so it is never the branch dropped for the budget,
-    // and so "show all" always includes it.
-    for (const name of defaultBranchNamesFor(candidateNames, defaultBranch)) push(name);
-    for (const name of candidateNames) push(name);
-    return ordered;
-  }, [candidateNames, currentBranch, defaultBranch, upstreamBranch]);
   const branchSelection = useGitHistoryBranchSelection({
     cwd: viewCwd,
-    candidates: candidateNames,
-    relevanceOrder,
+    entries: branchEntries,
     currentBranch,
     upstreamBranch,
     defaultBranch,
   });
-  const selectedBranches = branchSelection.selected;
+  const selectedRefs = branchSelection.selectedRefs;
 
   const worktreeEntries = useMemo(() => {
     const branchByPath = new Map<string, string>();
@@ -369,8 +358,14 @@ export function GitHistoryPanel(props: {
       ref: null,
       // Only a non-empty selection narrows the walk; an empty one (no branches at all)
       // falls back to every ref, matching how a commit graph is usually browsed.
-      refs: selectedBranches.length > 0 ? selectedBranches : null,
+      refs: selectedRefs.length > 0 ? selectedRefs : null,
       includeRemoteBranches: showRemoteBranches,
+      // The selection needs the branch list and the current branch's upstream. Walking the
+      // all-refs graph while those reads are pending drew a full graph and then redrew it
+      // when the smart selection landed; staying in the loading state draws only the final
+      // graph. `isLoading` (not `isPending`) keeps a query that is disabled for a missing
+      // cwd from holding the pane in loading forever.
+      enabled: !branchesQuery.isLoading && !statusQuery.isLoading,
     }),
   );
 
@@ -437,6 +432,34 @@ export function GitHistoryPanel(props: {
     return map;
   }, [layout.rows]);
 
+  // A junction is a commit where branches meet or split: a merge (several parents) or a
+  // fork (several children in the loaded walk). The lane layout cannot be the only signal,
+  // because a duplicate child lane is deduplicated before it reaches the parent.
+  const junctionShas = useMemo(() => {
+    const childCounts = new Map<string, number>();
+    for (const commit of commits) {
+      for (const parent of commit.parents) {
+        childCounts.set(parent, (childCounts.get(parent) ?? 0) + 1);
+      }
+    }
+    const junctions = new Set<string>();
+    for (const commit of commits) {
+      const row = rowBySha.get(commit.sha);
+      const handoff =
+        row?.passthrough.some((edge) => edge.input !== edge.output && edge.output === row.lane) ??
+        false;
+      if (
+        commit.parents.length > 1 ||
+        (childCounts.get(commit.sha) ?? 0) > 1 ||
+        (row?.convergingLanes.length ?? 0) > 0 ||
+        handoff
+      ) {
+        junctions.add(commit.sha);
+      }
+    }
+    return junctions;
+  }, [commits, rowBySha]);
+
   // A chip's colour comes from the lane its commit actually draws, so the chip and the line
   // in the graph can never disagree. Reading it from the whole walk (not only the visible
   // rows) keeps a branch's colour stable while it is scrolled out of view.
@@ -449,20 +472,7 @@ export function GitHistoryPanel(props: {
     [commits, layout.rows],
   );
 
-  // The smart default the reset button restores: the current branch and its upstream.
-  const defaultBranchSelection = useMemo(
-    () =>
-      computeDefaultBranchSelection({
-        candidates: candidateNames,
-        currentBranch,
-        upstreamBranch,
-        defaultBranch,
-      }),
-    [candidateNames, currentBranch, defaultBranch, upstreamBranch],
-  );
-  const canResetBranches =
-    selectedBranches.length !== defaultBranchSelection.length ||
-    selectedBranches.some((name, index) => name !== defaultBranchSelection[index]);
+  const canResetBranches = branchSelection.canReset;
 
   // Staged and unstaged work share one row; the detail switches between the two scopes.
   const workingTree = useMemo(() => {
@@ -492,17 +502,10 @@ export function GitHistoryPanel(props: {
     if (!isSearching) {
       for (const stash of stashes) result.push({ kind: "stash", stash });
     }
-    // The dashed link only joins the working tree to the checked-out commit when that commit
-    // is the very next one; a stash or another branch's tip in between would cross it.
-    const linkToHead =
-      showWorkingTree &&
-      stashes.length === 0 &&
-      headRow !== null &&
-      visibleCommits[0]?.sha === headRow.sha;
     const now = new Date();
     let previousDayKey: string | null = null;
     let previousRow: GitGraphRow | undefined;
-    visibleCommits.forEach((commit, index) => {
+    visibleCommits.forEach((commit) => {
       const day = calendarDayOf(commit.committedAt, now, formatLocale);
       if (day.key !== previousDayKey) {
         previousDayKey = day.key;
@@ -516,17 +519,46 @@ export function GitHistoryPanel(props: {
                 ? t("git:historyDayYesterday")
                 : day.label,
           lanes: isSearching ? [] : (previousRow?.outputLanes ?? []),
-          workingTreeLink:
-            index === 0 && linkToHead && headRow
-              ? { lane: headRow.lane, color: headRow.color }
-              : null,
         });
       }
-      result.push({ kind: "commit", commit, workingTreeAbove: index === 0 && linkToHead });
+      result.push({ kind: "commit", commit });
       previousRow = rowBySha.get(commit.sha);
     });
     return result;
-  }, [formatLocale, headRow, isSearching, rowBySha, stashes, t, visibleCommits, workingTree]);
+  }, [formatLocale, isSearching, rowBySha, stashes, t, visibleCommits, workingTree]);
+
+  // The dashed link joins the working tree to the checked-out commit while that commit is the
+  // first one in the walk. It is one path over the whole list, not a segment per row: stashes
+  // and the day label sit in between, and drawing each row separately restarts the dash phase
+  // (and lets the stash icon cover the line), which reads as a break.
+  const linkToHead =
+    !isSearching &&
+    workingTree !== null &&
+    headRow !== null &&
+    visibleCommits[0]?.sha === headRow.sha;
+  const workingTreeLink = useMemo(() => {
+    if (!linkToHead || headRow === null) return null;
+    let startY: number | null = null;
+    let endY: number | null = null;
+    let rowTop = 0;
+    for (const entry of entries) {
+      if (entry.kind === "workingTree") {
+        startY = rowTop + GIT_GRAPH_ROW_HEIGHT / 2 + GIT_WORKING_TREE_DOT_RADIUS;
+      }
+      if (entry.kind === "commit" && entry.commit.sha === headRow.sha) {
+        endY = rowTop + GIT_GRAPH_ROW_HEIGHT / 2 - GIT_COMMIT_DOT_RADIUS_CHECKED_OUT;
+        break;
+      }
+      rowTop += entry.kind === "day" ? GIT_HISTORY_DAY_ROW_HEIGHT : GIT_GRAPH_ROW_HEIGHT;
+    }
+    if (startY === null || endY === null || endY <= startY) return null;
+    const x = GIT_GRAPH_ROW_INSET_PX + laneCenter(headRow.lane, GIT_GRAPH_LANE_WIDTH);
+    return {
+      d: `M ${x} ${startY} L ${x} ${endY}`,
+      color: gitGraphLaneColor(headRow.color),
+      width: Math.max(graphColumnWidthValue, x + 8),
+    };
+  }, [entries, graphColumnWidthValue, headRow, linkToHead]);
 
   // Keyed by entry, so inserting a day label or the working-tree row recomputes the offsets
   // below it instead of reusing the previous list's positions by index.
@@ -803,6 +835,9 @@ export function GitHistoryPanel(props: {
           id: item.id,
           label: item.label,
           ...(item.separatorBefore ? { separatorBefore: true } : {}),
+          ...(item.children
+            ? { children: item.children.map((child) => ({ id: child.id, label: child.label })) }
+            : {}),
         })),
         { x: event.clientX, y: event.clientY },
       );
@@ -886,8 +921,9 @@ export function GitHistoryPanel(props: {
         showAllWorktrees={showAllWorktrees}
         onShowAllWorktreesChange={setShowAllWorktrees}
         hiddenWorktreeCount={hiddenWorktreeCount}
-        candidateBranches={candidateBranches}
-        selectedBranches={selectedBranches}
+        branchEntries={branchEntries}
+        defaultBranch={defaultBranch}
+        selectedBranchKeys={branchSelection.selectedKeys}
         branchColors={branchColors}
         droppedBranch={branchSelection.dropped}
         branchBudget={GIT_HISTORY_BRANCH_BUDGET}
@@ -901,6 +937,8 @@ export function GitHistoryPanel(props: {
         onResetBranches={branchSelection.reset}
         showRemoteBranches={showRemoteBranches}
         onShowRemoteBranchesChange={setShowRemoteBranches}
+        groupBranchMergeState={groupBranchMergeState}
+        onGroupBranchMergeStateChange={setGroupBranchMergeState}
         timestampFormat={settings.timestampFormat}
         search={search}
         onSearchChange={setSearch}
@@ -926,11 +964,13 @@ export function GitHistoryPanel(props: {
           // scrollbar appearing after the first page fits cannot change the list's height
           // (which reset the scroll position) or its width (which re-measured the graph).
           // The bottom gutter keeps the room for the graph's sideways scroll track.
-          "min-h-0 overflow-auto px-1.5 [scrollbar-gutter:stable]",
+          // The mask fades the first and last few pixels so lanes cross the viewport edge
+          // instead of ending in a hard cut while the list is scrolled.
+          "min-h-0 overflow-auto px-1.5 [scrollbar-gutter:stable] [-webkit-mask-image:linear-gradient(to_bottom,transparent,black_16px,black_calc(100%_-_16px),transparent)] [mask-image:linear-gradient(to_bottom,transparent,black_16px,black_calc(100%_-_16px),transparent)]",
           selection === null ? "flex-1" : detailExpanded ? "hidden" : "h-[48%] shrink-0",
         )}
       >
-        {historyQuery.isLoading ? (
+        {historyQuery.isPending && viewCwd !== null ? (
           <p className="px-1.5 py-2 text-ui-sm text-muted-foreground/70">
             {t("git:historyLoading")}
           </p>
@@ -962,7 +1002,6 @@ export function GitHistoryPanel(props: {
                       label={entry.label}
                       lanes={entry.lanes}
                       columnWidth={graphColumnWidthValue}
-                      workingTreeLink={entry.workingTreeLink}
                       flat={isSearching}
                     />
                   ) : entry.kind === "stash" ? (
@@ -976,7 +1015,7 @@ export function GitHistoryPanel(props: {
                   ) : entry.kind === "commit" ? (
                     renderCommitRow({
                       commit: entry.commit,
-                      workingTreeAbove: entry.workingTreeAbove,
+                      junction: junctionShas.has(entry.commit.sha),
                       columnWidth: graphColumnWidthValue,
                       isSearching,
                       row: rowBySha.get(entry.commit.sha),
@@ -1008,9 +1047,6 @@ export function GitHistoryPanel(props: {
                       deletions={workingTree.deletions}
                       columnWidth={graphColumnWidthValue}
                       headLane={headRow ? { lane: headRow.lane, color: headRow.color } : null}
-                      linkedToHead={entries.some(
-                        (candidate) => candidate.kind === "commit" && candidate.workingTreeAbove,
-                      )}
                       selected={selection?.kind === "workingTree"}
                       onSelect={() =>
                         selectEntry({
@@ -1024,6 +1060,23 @@ export function GitHistoryPanel(props: {
                 </div>
               );
             })}
+            {workingTreeLink ? (
+              <svg
+                className="pointer-events-none absolute left-0 top-0 z-10"
+                width={workingTreeLink.width}
+                height={virtualizer.getTotalSize()}
+                aria-hidden="true"
+              >
+                <path
+                  data-git-working-tree-link=""
+                  d={workingTreeLink.d}
+                  stroke={workingTreeLink.color}
+                  strokeWidth={2}
+                  strokeDasharray={WORKING_TREE_DASH}
+                  fill="none"
+                />
+              </svg>
+            ) : null}
           </div>
         )}
       </div>
@@ -1137,7 +1190,7 @@ export function GitHistoryPanel(props: {
 
 function renderCommitRow(input: {
   commit: GitHistoryCommit;
-  workingTreeAbove: boolean;
+  junction: boolean;
   columnWidth: number;
   isSearching: boolean;
   row: ReturnType<typeof layoutGitGraph>["rows"][number] | undefined;
@@ -1172,7 +1225,7 @@ function renderCommitRow(input: {
     <GitGraphCommitRow
       commit={input.commit}
       row={input.row}
-      workingTreeAbove={input.workingTreeAbove}
+      junction={input.junction}
       columnWidth={input.columnWidth}
       selected={input.selection?.kind === "commit" && input.selection.sha === input.commit.sha}
       onSelect={(sha) => input.onSelect({ kind: "commit", sha })}

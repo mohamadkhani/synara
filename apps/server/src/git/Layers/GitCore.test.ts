@@ -2,6 +2,7 @@
 // Purpose: Exercises GitCore repository operations, branch/worktree flows, and status summaries.
 // Layer: Server Git service tests
 // Depends on: Effect test layers plus real temporary Git repositories.
+import { execFileSync } from "node:child_process";
 import * as fsSync from "node:fs";
 import { existsSync } from "node:fs";
 import os from "node:os";
@@ -143,6 +144,49 @@ function initRepoWithoutCommit(cwd: string): Effect.Effect<void, GitCommandError
     yield* core.initRepo({ cwd });
     yield* git(cwd, ["config", "user.email", "test@test.com"]);
     yield* git(cwd, ["config", "user.name", "Test"]);
+  });
+}
+
+/**
+ * Build a superproject whose committed submodule is pinned to the module's first
+ * commit. The module keeps a second commit, so a test can move the checkout with
+ * `git(module, ["checkout", nextCommit])` and then restore it.
+ */
+function initRepoWithSubmodule(
+  superRepo: string,
+  sub: string,
+  modulePath = "sub",
+): Effect.Effect<
+  {
+    superRepo: string;
+    sub: string;
+    recordedCommit: string;
+    nextCommit: string;
+    modulePath: string;
+  },
+  GitCommandError | PlatformError.PlatformError,
+  GitCore | FileSystem.FileSystem
+> {
+  return Effect.gen(function* () {
+    yield* initRepoWithCommit(superRepo);
+    yield* initRepoWithCommit(sub);
+
+    yield* writeTextFile(path.join(sub, "next.txt"), "next\n");
+    yield* git(sub, ["add", "."]);
+    yield* git(sub, ["commit", "-m", "next"]);
+    const nextCommit = yield* git(sub, ["rev-parse", "HEAD"]);
+    const recordedCommit = yield* git(sub, ["rev-parse", "HEAD~1"]);
+    yield* git(sub, ["checkout", "--quiet", recordedCommit]);
+
+    const added = yield* Effect.exit(
+      git(superRepo, ["-c", "protocol.file.allow=always", "submodule", "add", sub, modulePath]),
+    );
+    // Local-path submodules depend on the environment's protocol policy; fail
+    // here so the gitlink paths below are never silently skipped.
+    expect(Exit.isSuccess(added)).toBe(true);
+    yield* git(superRepo, ["commit", "-m", "add submodule"]);
+
+    return { superRepo, sub, recordedCommit, nextCommit, modulePath };
   });
 }
 
@@ -1296,6 +1340,346 @@ it.layer(TestLayer)("git integration", (it) => {
         expect(remoteBranch?.lastCommitAt).toBe("2038-01-01T00:00:00Z");
         // Different dates prove each branch reads its own row, not one shared value.
         expect(localBranch?.lastCommitAt).not.toBe(remoteBranch?.lastCommitAt);
+      }),
+    );
+
+    it.effect("adds merge hints only when includeMergeState is set", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const defaultBranch = yield* currentBranchName(tmp);
+
+        yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/merged" });
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/merged" });
+        yield* commitWithDate(
+          tmp,
+          "merged.txt",
+          "merged change\n",
+          "Thu, 1 Jan 2037 00:00:00 +0000",
+          "merged work",
+        );
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: defaultBranch });
+        yield* git(tmp, ["merge", "--no-ff", "-m", "merge feature", "feature/merged"]);
+
+        yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/rebased" });
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/rebased" });
+        yield* commitWithDate(
+          tmp,
+          "rebased.txt",
+          "rebased change\n",
+          "Fri, 1 Jan 2037 00:00:00 +0000",
+          "rebased work",
+        );
+        const rebasedSha = yield* git(tmp, ["rev-parse", "HEAD"]);
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: defaultBranch });
+        // A cherry-pick proves the branch's patch is already on the default branch without
+        // making the branch tip an ancestor, which is the rebase-merged shape.
+        yield* git(tmp, ["cherry-pick", rebasedSha]);
+
+        yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/unmerged" });
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/unmerged" });
+        yield* commitWithDate(
+          tmp,
+          "unmerged.txt",
+          "unmerged change\n",
+          "Sat, 1 Jan 2037 00:00:00 +0000",
+          "unmerged work",
+        );
+
+        const withoutHints = yield* (yield* GitCore).listBranches({ cwd: tmp });
+        expect(withoutHints.branches.every((branch) => branch.mergeState === undefined)).toBe(true);
+
+        const result = yield* (yield* GitCore).listBranches({
+          cwd: tmp,
+          includeMergeState: true,
+        });
+        const stateOf = (name: string) =>
+          result.branches.find((branch) => branch.name === name)?.mergeState;
+
+        expect(stateOf(defaultBranch)).toBe("merged");
+        expect(stateOf("feature/merged")).toBe("merged");
+        expect(stateOf("feature/rebased")).toBe("rebase-merged");
+        expect(stateOf("feature/unmerged")).toBe("unmerged");
+      }),
+    );
+
+    it.effect("reads merge state for fetched remote branches", () =>
+      Effect.gen(function* () {
+        const remote = yield* makeTmpDir();
+        const tmp = yield* makeTmpDir();
+
+        yield* git(remote, ["init", "--bare"]);
+        yield* initRepoWithCommit(tmp);
+        const defaultBranch = yield* currentBranchName(tmp);
+        yield* git(tmp, ["remote", "add", "origin", remote]);
+        yield* git(tmp, ["push", "-u", "origin", defaultBranch]);
+
+        yield* git(tmp, ["checkout", "-b", "feature/remote-merged"]);
+        yield* commitWithDate(
+          tmp,
+          "remote-merged.txt",
+          "remote merged\n",
+          "Thu, 1 Jan 2037 00:00:00 +0000",
+          "remote merged work",
+        );
+        yield* git(tmp, ["push", "-u", "origin", "feature/remote-merged"]);
+        yield* git(tmp, ["checkout", defaultBranch]);
+        yield* git(tmp, ["merge", "--no-ff", "-m", "merge remote", "feature/remote-merged"]);
+        yield* git(tmp, ["push", "origin", defaultBranch]);
+
+        yield* git(tmp, ["checkout", "-b", "feature/remote-unmerged"]);
+        yield* commitWithDate(
+          tmp,
+          "remote-unmerged.txt",
+          "remote unmerged\n",
+          "Fri, 1 Jan 2037 00:00:00 +0000",
+          "remote unmerged work",
+        );
+        yield* git(tmp, ["push", "-u", "origin", "feature/remote-unmerged"]);
+        yield* git(tmp, ["checkout", defaultBranch]);
+        yield* git(tmp, ["branch", "-D", "feature/remote-merged", "feature/remote-unmerged"]);
+
+        const result = yield* (yield* GitCore).listBranches({
+          cwd: tmp,
+          includeMergeState: true,
+        });
+        const stateOf = (name: string) =>
+          result.branches.find((branch) => branch.name === name)?.mergeState;
+
+        expect(stateOf("origin/feature/remote-merged")).toBe("merged");
+        expect(stateOf("origin/feature/remote-unmerged")).toBe("unmerged");
+      }),
+    );
+
+    it.effect("labels unmerged branches past the legacy forty-branch bound", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const defaultBranch = yield* currentBranchName(tmp);
+
+        yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/topic-base" });
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/topic-base" });
+        yield* commitWithDate(
+          tmp,
+          "topic.txt",
+          "topic change\n",
+          "Thu, 1 Jan 2037 00:00:00 +0000",
+          "topic work",
+        );
+        // Forty-five more refs on the same unmerged commit: the previous fixed bound of
+        // forty would have left the tail of this list unlabelled.
+        const topicBranches = Array.from(
+          { length: 45 },
+          (_value, index) => `feature/topic-${String(index).padStart(2, "0")}`,
+        );
+        yield* Effect.forEach(topicBranches, (name) => git(tmp, ["branch", name]), {
+          discard: true,
+        });
+
+        const result = yield* (yield* GitCore).listBranches({
+          cwd: tmp,
+          includeMergeState: true,
+        });
+        const stateOf = (name: string) =>
+          result.branches.find((branch) => branch.name === name)?.mergeState;
+
+        expect(stateOf(defaultBranch)).toBe("merged");
+        for (const name of ["feature/topic-base", ...topicBranches]) {
+          expect(stateOf(name)).toBe("unmerged");
+        }
+      }),
+    );
+
+    // README supports Git 2.29, which has neither the ahead-behind atom nor
+    // `merge-tree --write-tree`, so a shim that rejects both runs one repository through the
+    // older ancestry plus `git cherry` read and leaves the squash hint out.
+    it.effect.skipIf(process.platform === "win32")(
+      "falls back when the Git in use lacks ahead-behind and merge-tree",
+      () =>
+        Effect.gen(function* () {
+          const tmp = yield* makeTmpDir();
+          yield* initRepoWithCommit(tmp);
+          const defaultBranch = yield* currentBranchName(tmp);
+
+          yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/merged-in" });
+          yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/merged-in" });
+          yield* commitWithDate(
+            tmp,
+            "merged-in.txt",
+            "merged in\n",
+            "Thu, 1 Jan 2037 00:00:00 +0000",
+            "merged in work",
+          );
+          yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: defaultBranch });
+          yield* git(tmp, ["merge", "--no-ff", "-m", "merge feature", "feature/merged-in"]);
+
+          // Two commits, so the squash commit's patch matches neither one and `git cherry`
+          // reports them as missing rather than patch-equivalent.
+          yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/squashed" });
+          yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/squashed" });
+          yield* commitWithDate(
+            tmp,
+            "squashed-a.txt",
+            "a\n",
+            "Fri, 1 Jan 2037 00:00:00 +0000",
+            "squashed a",
+          );
+          yield* commitWithDate(
+            tmp,
+            "squashed-b.txt",
+            "b\n",
+            "Fri, 1 Jan 2037 01:00:00 +0000",
+            "squashed b",
+          );
+          yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: defaultBranch });
+          yield* git(tmp, ["merge", "--squash", "feature/squashed"]);
+          yield* git(tmp, ["commit", "-m", "squash feature/squashed"]);
+
+          yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/still-open" });
+          yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/still-open" });
+          yield* commitWithDate(
+            tmp,
+            "still-open.txt",
+            "still open\n",
+            "Sat, 1 Jan 2037 00:00:00 +0000",
+            "still open work",
+          );
+
+          const realGit = execFileSync("sh", ["-c", "command -v git"], {
+            encoding: "utf8",
+          }).trim();
+          const shimDir = yield* makeTmpDir();
+          yield* Effect.promise(() =>
+            fs.writeFile(
+              path.join(shimDir, "git"),
+              [
+                "#!/bin/sh",
+                'for arg in "$@"; do',
+                '  case "$arg" in',
+                `    *ahead-behind*) echo rejected >> "${shimDir}/ahead-behind"; echo "fatal: unknown field name: ahead-behind" >&2; exit 128 ;;`,
+                `    merge-tree*) echo rejected >> "${shimDir}/merge-tree"; echo "fatal: unknown option" >&2; exit 129 ;;`,
+                "  esac",
+                "done",
+                `exec "${realGit}" "$@"`,
+                "",
+              ].join("\n"),
+              { mode: 0o755 },
+            ),
+          );
+          const originalPath = process.env.PATH;
+          process.env.PATH = [shimDir, originalPath ?? ""].filter(Boolean).join(path.delimiter);
+
+          const result = yield* (yield* GitCore)
+            .listBranches({ cwd: tmp, includeMergeState: true })
+            .pipe(
+              Effect.ensuring(
+                Effect.sync(() => {
+                  if (originalPath === undefined) delete process.env.PATH;
+                  else process.env.PATH = originalPath;
+                }),
+              ),
+            );
+          const stateOf = (name: string) =>
+            result.branches.find((branch) => branch.name === name)?.mergeState;
+
+          expect(stateOf(defaultBranch)).toBe("merged");
+          expect(stateOf("feature/merged-in")).toBe("merged");
+          expect(stateOf("feature/still-open")).toBe("unmerged");
+          // Without the merge check the squash keeps the `git cherry` answer instead of
+          // claiming a state the Git in use cannot prove.
+          expect(stateOf("feature/squashed")).toBe("unmerged");
+          // Proves both reads went through the shim.
+          expect(existsSync(path.join(shimDir, "ahead-behind"))).toBe(true);
+          expect(existsSync(path.join(shimDir, "merge-tree"))).toBe(true);
+        }),
+    );
+
+    it.effect("labels a squash merge after the default branch has moved on", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const defaultBranch = yield* currentBranchName(tmp);
+
+        yield* (yield* GitCore).createBranch({ cwd: tmp, branch: "feature/squashed" });
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: "feature/squashed" });
+        yield* commitWithDate(
+          tmp,
+          "squashed-a.txt",
+          "a\n",
+          "Thu, 1 Jan 2037 00:00:00 +0000",
+          "squash a",
+        );
+        yield* commitWithDate(
+          tmp,
+          "squashed-b.txt",
+          "b\n",
+          "Fri, 1 Jan 2037 00:00:00 +0000",
+          "squash b",
+        );
+
+        yield* (yield* GitCore).checkoutBranch({ cwd: tmp, branch: defaultBranch });
+        yield* git(tmp, ["merge", "--squash", "feature/squashed"]);
+        yield* git(tmp, ["commit", "-m", "squash feature/squashed"]);
+        // The default's tree no longer matches the branch tip, so only a real merge check
+        // can tell that the branch's work is already here.
+        yield* commitWithDate(
+          tmp,
+          "later.txt",
+          "later\n",
+          "Sat, 1 Jan 2037 00:00:00 +0000",
+          "later work",
+        );
+
+        const readLooseObjects = () =>
+          git(tmp, ["count-objects", "-v"]).pipe(
+            Effect.map(
+              (stdout) =>
+                stdout.split("\n").find((line) => line.startsWith("count: ")) ?? "count: unknown",
+            ),
+          );
+        const before = yield* readLooseObjects();
+        const result = yield* (yield* GitCore).listBranches({
+          cwd: tmp,
+          includeMergeState: true,
+        });
+        const after = yield* readLooseObjects();
+        const stateOf = (name: string) =>
+          result.branches.find((branch) => branch.name === name)?.mergeState;
+
+        expect(stateOf("feature/squashed")).toBe("squash-merged");
+        expect(stateOf(defaultBranch)).toBe("merged");
+        // The merge check writes into a scratch object directory, so a badge read adds
+        // nothing to the repository's object database.
+        expect(after).toBe(before);
+      }),
+    );
+
+    it.effect("leaves a branch too far ahead to prove without a hint", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const defaultBranch = yield* currentBranchName(tmp);
+
+        // Empty plumbing commits reach the ahead limit without paying for a checkout and
+        // a file write per commit.
+        const tree = yield* git(tmp, ["rev-parse", `${defaultBranch}^{tree}`]);
+        let parent = yield* git(tmp, ["rev-parse", defaultBranch]);
+        for (let index = 0; index < 205; index += 1) {
+          parent = yield* git(tmp, ["commit-tree", tree, "-p", parent, "-m", `long ${index}`]);
+        }
+        yield* git(tmp, ["update-ref", "refs/heads/feature/diverged", parent]);
+
+        // Proving a long unique history patch-equivalent costs seconds per branch, so the
+        // hint stops at the ahead limit instead of running `git cherry` for it.
+        const result = yield* (yield* GitCore).listBranches({
+          cwd: tmp,
+          includeMergeState: true,
+        });
+        const stateOf = (name: string) =>
+          result.branches.find((branch) => branch.name === name)?.mergeState;
+
+        expect(stateOf(defaultBranch)).toBe("merged");
+        expect(stateOf("feature/diverged")).toBe("unknown");
       }),
     );
   });
@@ -5589,6 +5973,21 @@ it.layer(TestLayer)("git integration", (it) => {
       }),
     );
 
+    it.effect("stages a bracketed path without staging glob matches", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        yield* writeTextFile(path.join(tmp, "[id].tsx"), "id\n");
+        yield* writeTextFile(path.join(tmp, "i.tsx"), "i\n");
+        yield* writeTextFile(path.join(tmp, "d.tsx"), "d\n");
+
+        yield* (yield* GitCore).stageFiles(tmp, ["[id].tsx"]);
+
+        // As a glob, `[id].tsx` would also match `i.tsx` and `d.tsx`.
+        expect(yield* git(tmp, ["diff", "--cached", "--name-only", "-z"])).toBe("[id].tsx\0");
+      }),
+    );
+
     it.effect("commits and pushes a large diff, then skips when up to date", () =>
       Effect.gen(function* () {
         const tmp = yield* makeTmpDir();
@@ -5816,6 +6215,593 @@ it.layer(TestLayer)("git integration", (it) => {
         expect(result.branches.every((branch) => !branch.isRemote)).toBe(true);
         expect(didFailRemoteBranches).toBe(true);
         expect(didFailRemoteNames).toBe(true);
+      }),
+    );
+  });
+
+  describe("discard files", () => {
+    it.effect("restores tracked files and removes staged and untracked files", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+
+        yield* writeTextFile(path.join(tmp, "README.md"), "changed\n");
+        yield* writeTextFile(path.join(tmp, "staged.txt"), "staged\n");
+        yield* git(tmp, ["add", "staged.txt"]);
+        yield* writeTextFile(path.join(tmp, "untracked.txt"), "untracked\n");
+
+        yield* core.discardFiles(tmp, ["README.md", "staged.txt", "untracked.txt"]);
+
+        expect(yield* readTextFile(path.join(tmp, "README.md"))).toBe("# test\n");
+        expect(existsSync(path.join(tmp, "staged.txt"))).toBe(false);
+        expect(existsSync(path.join(tmp, "untracked.txt"))).toBe(false);
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("restores a file whose name looks like a glob", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+        const globFile = path.join(tmp, "[id].tsx");
+
+        yield* writeTextFile(globFile, "original\n");
+        yield* git(tmp, ["add", "--", ":(literal)[id].tsx"]);
+        yield* git(tmp, ["commit", "-m", "add glob file"]);
+        yield* writeTextFile(globFile, "changed\n");
+
+        yield* core.discardFiles(tmp, ["[id].tsx"]);
+
+        expect(yield* readTextFile(globFile)).toBe("original\n");
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("discards a path with a significant trailing space", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+        const spacedPath = path.join(tmp, "notes ");
+
+        yield* writeTextFile(spacedPath, "original\n");
+        yield* git(tmp, ["add", "--", ":(literal)notes "]);
+        yield* git(tmp, ["commit", "-m", "add spaced name"]);
+        yield* writeTextFile(spacedPath, "changed\n");
+        // A file whose name is the spaced one with the space trimmed must not be
+        // touched by the discard request for `notes `.
+        yield* writeTextFile(path.join(tmp, "notes"), "other\n");
+
+        yield* core.discardFiles(tmp, ["notes "]);
+
+        expect(yield* readTextFile(spacedPath)).toBe("original\n");
+        expect(yield* readTextFile(path.join(tmp, "notes"))).toBe("other\n");
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("?? notes");
+      }),
+    );
+
+    it.effect("discards a staged rename by both paths", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+
+        yield* writeTextFile(path.join(tmp, "old.txt"), "old content\n");
+        yield* git(tmp, ["add", "old.txt"]);
+        yield* git(tmp, ["commit", "-m", "add old"]);
+        yield* git(tmp, ["mv", "old.txt", "new.txt"]);
+
+        yield* core.discardFiles(tmp, ["new.txt", "old.txt"]);
+
+        expect(yield* readTextFile(path.join(tmp, "old.txt"))).toBe("old content\n");
+        expect(existsSync(path.join(tmp, "new.txt"))).toBe(false);
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("discards a staged rename target by restoring its source", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+
+        yield* writeTextFile(path.join(tmp, "old.txt"), "old content\n");
+        yield* git(tmp, ["add", "old.txt"]);
+        yield* git(tmp, ["commit", "-m", "add old"]);
+        yield* git(tmp, ["mv", "old.txt", "new.txt"]);
+        yield* writeTextFile(path.join(tmp, "new.txt"), "old content\nedited\n");
+
+        yield* core.discardFiles(tmp, ["new.txt"]);
+
+        expect(yield* readTextFile(path.join(tmp, "old.txt"))).toBe("old content\n");
+        expect(existsSync(path.join(tmp, "new.txt"))).toBe(false);
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("refuses to discard a rename target that would overwrite a new source file", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+
+        yield* writeTextFile(path.join(tmp, "a"), "original\n");
+        yield* git(tmp, ["add", "a"]);
+        yield* git(tmp, ["commit", "-m", "add a"]);
+        yield* git(tmp, ["mv", "a", "b"]);
+        yield* writeTextFile(path.join(tmp, "a"), "new content\n");
+
+        const before = yield* git(tmp, ["status", "--porcelain"]);
+        expect(before).toContain("R  a -> b");
+        const failed = yield* Effect.exit(core.discardFiles(tmp, ["b"]));
+
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect(yield* readTextFile(path.join(tmp, "a"))).toBe("new content\n");
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe(before);
+      }),
+    );
+
+    it.effect("restores a deleted tracked file", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+        const readmePath = path.join(tmp, "README.md");
+
+        yield* Effect.promise(() => fs.rm(readmePath));
+
+        yield* core.discardFiles(tmp, ["README.md"]);
+
+        expect(yield* readTextFile(readmePath)).toBe("# test\n");
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("discards staged and untracked files in a repository without HEAD", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithoutCommit(tmp);
+        const core = yield* GitCore;
+
+        yield* writeTextFile(path.join(tmp, "staged.txt"), "staged\n");
+        yield* git(tmp, ["add", "staged.txt"]);
+        yield* writeTextFile(path.join(tmp, "untracked.txt"), "untracked\n");
+
+        yield* core.discardFiles(tmp, ["staged.txt", "untracked.txt"]);
+
+        expect(existsSync(path.join(tmp, "staged.txt"))).toBe(false);
+        expect(existsSync(path.join(tmp, "untracked.txt"))).toBe(false);
+        expect(yield* git(tmp, ["ls-files"])).toBe("");
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("removes a force-added ignored file when discarding", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+        const ignoredPath = path.join(tmp, "out", "build.bin");
+
+        yield* writeTextFile(path.join(tmp, ".gitignore"), "out/\n");
+        yield* git(tmp, ["add", ".gitignore"]);
+        yield* git(tmp, ["commit", "-m", "ignore out"]);
+        yield* Effect.promise(() => fs.mkdir(path.join(tmp, "out"), { recursive: true }));
+        yield* writeTextFile(ignoredPath, "binary\n");
+        yield* git(tmp, ["add", "-f", "out/build.bin"]);
+
+        yield* core.discardFiles(tmp, ["out/build.bin"]);
+
+        expect(existsSync(ignoredPath)).toBe(false);
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("removes an untracked file that collides with a HEAD directory", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+
+        yield* Effect.promise(() => fs.mkdir(path.join(tmp, "src"), { recursive: true }));
+        yield* writeTextFile(path.join(tmp, "src", "a.ts"), "tracked\n");
+        yield* git(tmp, ["add", "."]);
+        yield* git(tmp, ["commit", "-m", "add src"]);
+        yield* writeTextFile(path.join(tmp, "src", "a.ts"), "modified\n");
+        yield* git(tmp, ["add", "src/a.ts"]);
+        yield* Effect.promise(() => fs.rm(path.join(tmp, "src"), { recursive: true, force: true }));
+        yield* writeTextFile(path.join(tmp, "src"), "untracked\n");
+
+        yield* core.discardFiles(tmp, ["src"]);
+
+        expect(existsSync(path.join(tmp, "src"))).toBe(false);
+        expect(existsSync(path.join(tmp, "src", "a.ts"))).toBe(false);
+        // Only the untracked file is removed; the staged change stays in the index
+        // and its working-tree deletion is untouched.
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("MD src/a.ts");
+      }),
+    );
+
+    it.effect("refuses to restore a file over a working-tree directory", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+        const filePath = path.join(tmp, "src");
+
+        yield* writeTextFile(filePath, "tracked file\n");
+        yield* git(tmp, ["add", "src"]);
+        yield* git(tmp, ["commit", "-m", "add src file"]);
+        // `git restore` would delete the directory and write the file in its place.
+        yield* Effect.promise(() => fs.rm(filePath));
+        yield* Effect.promise(() => fs.mkdir(filePath, { recursive: true }));
+        yield* writeTextFile(path.join(filePath, "inner.txt"), "inner\n");
+
+        const failed = yield* Effect.exit(core.discardFiles(tmp, ["src"]));
+
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect(yield* readTextFile(path.join(filePath, "inner.txt"))).toBe("inner\n");
+      }),
+    );
+
+    it.effect("refuses to restore a nested file over a file at its parent", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+
+        yield* Effect.promise(() => fs.mkdir(path.join(tmp, "a"), { recursive: true }));
+        yield* writeTextFile(path.join(tmp, "a", "b"), "tracked\n");
+        yield* git(tmp, ["add", "a/b"]);
+        yield* git(tmp, ["commit", "-m", "add nested file"]);
+        // A file at the parent makes `lstat("a/b")` fail with ENOTDIR; a restore
+        // would replace the parent file with a directory.
+        yield* Effect.promise(() => fs.rm(path.join(tmp, "a"), { recursive: true }));
+        yield* writeTextFile(path.join(tmp, "a"), "untracked parent\n");
+
+        const failed = yield* Effect.exit(core.discardFiles(tmp, ["a/b"]));
+
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect(yield* readTextFile(path.join(tmp, "a"))).toBe("untracked parent\n");
+      }),
+    );
+
+    it.effect("refuses to restore a file through a symlinked parent directory", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+        const parent = path.join(tmp, "d");
+        const target = yield* makeTmpDir();
+
+        yield* Effect.promise(() => fs.mkdir(parent));
+        yield* writeTextFile(path.join(parent, "f"), "tracked\n");
+        yield* git(tmp, ["add", "d/f"]);
+        yield* git(tmp, ["commit", "-m", "add nested file"]);
+        yield* writeTextFile(path.join(target, "f"), "outside\n");
+        // `lstat("d/f")` follows the parent symlink and reports a file; a
+        // restore would delete the symlink and create a real directory.
+        yield* Effect.promise(() => fs.rm(parent, { recursive: true }));
+        yield* Effect.promise(() => fs.symlink(target, parent));
+
+        const failed = yield* Effect.exit(core.discardFiles(tmp, ["d/f"]));
+
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect((yield* Effect.promise(() => fs.lstat(parent))).isSymbolicLink()).toBe(true);
+        expect(yield* readTextFile(path.join(target, "f"))).toBe("outside\n");
+      }),
+    );
+
+    it.effect("keeps a directory when discarding an index-only file at its path", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+
+        yield* writeTextFile(path.join(tmp, "docs"), "staged\n");
+        yield* git(tmp, ["add", "docs"]);
+        // Replace the staged file with a directory before discarding it.
+        yield* Effect.promise(() => fs.rm(path.join(tmp, "docs")));
+        yield* Effect.promise(() => fs.mkdir(path.join(tmp, "docs")));
+        yield* writeTextFile(path.join(tmp, "docs", "notes.md"), "notes\n");
+
+        yield* core.discardFiles(tmp, ["docs"]);
+
+        expect(yield* git(tmp, ["ls-files", "--", "docs"])).toBe("");
+        expect(yield* readTextFile(path.join(tmp, "docs", "notes.md"))).toBe("notes\n");
+      }),
+    );
+
+    it.effect("refuses to discard a submodule whose path is a regular file", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        yield* initRepoWithCommit(superRepo);
+        yield* initRepoWithCommit(sub);
+
+        const added = yield* Effect.exit(
+          git(superRepo, ["-c", "protocol.file.allow=always", "submodule", "add", sub, "sub"]),
+        );
+        expect(Exit.isSuccess(added)).toBe(true);
+        yield* git(superRepo, ["commit", "-m", "add submodule"]);
+
+        const module = path.join(superRepo, "sub");
+        yield* Effect.promise(() => fs.rm(module, { recursive: true }));
+        yield* writeTextFile(module, "not a submodule\n");
+
+        const core = yield* GitCore;
+        const failed = yield* Effect.exit(core.discardFiles(superRepo, ["sub"]));
+
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect(yield* readTextFile(module)).toBe("not a submodule\n");
+      }),
+    );
+
+    it.effect("restores a submodule checkout to the recorded commit", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        const { recordedCommit, nextCommit } = yield* initRepoWithSubmodule(superRepo, sub);
+
+        const module = path.join(superRepo, "sub");
+        yield* git(module, ["checkout", "--quiet", nextCommit]);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("M sub");
+        expect(yield* git(superRepo, ["diff", "--name-only"])).toBe("sub");
+
+        const core = yield* GitCore;
+        yield* core.discardFiles(superRepo, ["sub"]);
+
+        expect(yield* git(module, ["rev-parse", "HEAD"])).toBe(recordedCommit);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("refuses to discard a submodule with a dirty checkout", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        const { recordedCommit, nextCommit } = yield* initRepoWithSubmodule(superRepo, sub);
+
+        const module = path.join(superRepo, "sub");
+        const tracked = path.join(module, "README.md");
+        yield* writeTextFile(tracked, "dirty\n");
+        // The test helper trims stdout, so the worktree-space column is gone.
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("M sub");
+        // The inner edit never enters the superproject diff; only the gitlink shows.
+        expect(yield* git(superRepo, ["diff", "--name-only"])).toBe("sub");
+
+        const core = yield* GitCore;
+        const error = yield* core.discardFiles(superRepo, ["sub"]).pipe(Effect.flip);
+        expect(error.message).toBe(
+          `Submodule "sub" has uncommitted changes. Discard them inside the submodule first, then retry.`,
+        );
+        expect(yield* readTextFile(tracked)).toBe("dirty\n");
+
+        // Clearing the inner edit lets the recursive restore move the checkout
+        // again, so the clean path keeps working.
+        yield* git(module, ["restore", "--", "README.md"]);
+        yield* git(module, ["checkout", "--quiet", nextCommit]);
+        yield* core.discardFiles(superRepo, ["sub"]);
+        expect(yield* git(module, ["rev-parse", "HEAD"])).toBe(recordedCommit);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("restores a submodule that has untracked files", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        const { recordedCommit, nextCommit } = yield* initRepoWithSubmodule(superRepo, sub);
+
+        const module = path.join(superRepo, "sub");
+        yield* git(module, ["checkout", "--quiet", nextCommit]);
+        const scratch = path.join(module, "scratch.txt");
+        yield* writeTextFile(scratch, "scratch\n");
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("M sub");
+
+        const core = yield* GitCore;
+        yield* core.discardFiles(superRepo, ["sub"]);
+
+        expect(yield* git(module, ["rev-parse", "HEAD"])).toBe(recordedCommit);
+        expect(yield* readTextFile(scratch)).toBe("scratch\n");
+      }),
+    );
+
+    it.effect("restores a submodule whose path contains the config marker", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        const { recordedCommit, nextCommit, modulePath } = yield* initRepoWithSubmodule(
+          superRepo,
+          sub,
+          "a.path b",
+        );
+
+        const module = path.join(superRepo, modulePath);
+        yield* git(module, ["checkout", "--quiet", nextCommit]);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).not.toBe("");
+
+        const core = yield* GitCore;
+        yield* core.discardFiles(superRepo, [modulePath]);
+
+        expect(yield* git(module, ["rev-parse", "HEAD"])).toBe(recordedCommit);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("restores a gitlink deleted from the index", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        const { recordedCommit } = yield* initRepoWithSubmodule(superRepo, sub);
+
+        yield* git(superRepo, ["rm", "--cached", "sub"]);
+
+        const stagedDeletion = yield* git(superRepo, ["status", "--porcelain"]);
+        expect(stagedDeletion.split("\n")).toEqual(["D  sub", "?? sub/"]);
+
+        const core = yield* GitCore;
+        yield* core.discardFiles(superRepo, ["sub"]);
+
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("");
+        expect(yield* git(path.join(superRepo, "sub"), ["rev-parse", "HEAD"])).toBe(recordedCommit);
+      }),
+    );
+
+    it.effect("unstages a staged gitlink in a repository without HEAD", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        yield* initRepoWithoutCommit(tmp);
+        yield* initRepoWithCommit(sub);
+        const subCommit = yield* git(sub, ["rev-parse", "HEAD"]);
+
+        yield* git(tmp, ["update-index", "--add", "--cacheinfo", `160000,${subCommit},sub`]);
+        yield* Effect.promise(() => fs.mkdir(path.join(tmp, "sub"), { recursive: true }));
+        yield* writeTextFile(path.join(tmp, "sub", "nested.txt"), "nested\n");
+
+        const core = yield* GitCore;
+        yield* core.discardFiles(tmp, ["sub"]);
+
+        expect(yield* git(tmp, ["ls-files"])).toBe("");
+        // The checkout is untracked after the unstage, so it stays in place.
+        expect(existsSync(path.join(tmp, "sub", "nested.txt"))).toBe(true);
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("?? sub/");
+      }),
+    );
+
+    it.effect("restores a partially staged file to HEAD content", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const core = yield* GitCore;
+        const readmePath = path.join(tmp, "README.md");
+
+        yield* writeTextFile(readmePath, "staged\n");
+        yield* git(tmp, ["add", "README.md"]);
+        yield* writeTextFile(readmePath, "working tree\n");
+
+        yield* core.discardFiles(tmp, ["README.md"]);
+
+        expect(yield* readTextFile(readmePath)).toBe("# test\n");
+        expect(yield* git(tmp, ["status", "--porcelain"])).toBe("");
+      }),
+    );
+
+    it.effect("unstages a staged submodule without removing its checkout", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        yield* initRepoWithCommit(superRepo);
+        yield* initRepoWithCommit(sub);
+        yield* writeTextFile(path.join(sub, "f.txt"), "f\n");
+        yield* git(sub, ["add", "."]);
+        yield* git(sub, ["commit", "-m", "add f"]);
+
+        const added = yield* Effect.exit(
+          git(superRepo, ["-c", "protocol.file.allow=always", "submodule", "add", sub, "sm"]),
+        );
+        // Local-path submodules depend on the environment's protocol policy; fail
+        // here so the gitlink path below is never silently skipped.
+        expect(Exit.isSuccess(added)).toBe(true);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("A  .gitmodules\nA  sm");
+
+        const core = yield* GitCore;
+        yield* core.discardFiles(superRepo, ["sm"]);
+
+        expect(yield* git(superRepo, ["ls-files", "--", "sm"])).toBe("");
+        // The checkout holds uncommitted work, so the discard must keep it.
+        expect(existsSync(path.join(superRepo, "sm"))).toBe(true);
+        expect(existsSync(path.join(superRepo, "sm", "f.txt"))).toBe(true);
+        expect(existsSync(path.join(superRepo, "sm", ".git"))).toBe(true);
+        // `.gitmodules` is a separate path, so discarding only the submodule
+        // leaves its staged config entry in place.
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("A  .gitmodules\n?? sm/");
+      }),
+    );
+
+    it.effect("refuses to discard an untracked nested repository", () =>
+      Effect.gen(function* () {
+        const tmp = yield* makeTmpDir();
+        yield* initRepoWithCommit(tmp);
+        const vendor = path.join(tmp, "vendor");
+        yield* initRepoWithCommit(vendor);
+
+        const core = yield* GitCore;
+        const failed = yield* Effect.exit(core.discardFiles(tmp, ["vendor"]));
+
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect(existsSync(path.join(vendor, ".git"))).toBe(true);
+        expect(yield* readTextFile(path.join(vendor, "README.md"))).toBe("# test\n");
+      }),
+    );
+
+    it.effect("requires .gitmodules before restoring a removed submodule", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        yield* initRepoWithCommit(superRepo);
+        yield* initRepoWithCommit(sub);
+
+        yield* git(superRepo, ["-c", "protocol.file.allow=always", "submodule", "add", sub, "sub"]);
+        yield* git(superRepo, ["commit", "-m", "add submodule"]);
+        // `git rm` stages both the gitlink deletion and the `.gitmodules`
+        // removal; the working config no longer maps `sub`.
+        yield* git(superRepo, ["rm", "sub"]);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("M  .gitmodules\nD  sub");
+
+        const core = yield* GitCore;
+        const failed = yield* Effect.exit(core.discardFiles(superRepo, ["sub"]));
+
+        // Failing before the restore leaves both the index and worktree intact.
+        expect(Exit.isFailure(failed)).toBe(true);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("M  .gitmodules\nD  sub");
+
+        // Discarding the config change first makes the submodule mapping
+        // available, so the gitlink restore can populate the checkout.
+        yield* git(superRepo, [
+          "restore",
+          "--source=HEAD",
+          "--staged",
+          "--worktree",
+          "--",
+          ".gitmodules",
+        ]);
+        yield* core.discardFiles(superRepo, ["sub"]);
+
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("");
+        expect((yield* git(superRepo, ["submodule", "status"])).startsWith("-")).toBe(false);
+        expect(existsSync(path.join(superRepo, "sub", "README.md"))).toBe(true);
+      }),
+    );
+
+    it.effect("restores a gitlink mapped only by the index .gitmodules", () =>
+      Effect.gen(function* () {
+        const superRepo = yield* makeTmpDir();
+        const sub = yield* makeTmpDir();
+        yield* initRepoWithCommit(superRepo);
+        yield* initRepoWithCommit(sub);
+
+        const added = yield* Effect.exit(
+          git(superRepo, ["-c", "protocol.file.allow=always", "submodule", "add", sub, "sub"]),
+        );
+        expect(Exit.isSuccess(added)).toBe(true);
+        yield* git(superRepo, ["commit", "-m", "add submodule"]);
+
+        // A staged gitlink deletion and a deleted working `.gitmodules` leave the
+        // mapping only in the index blob.
+        yield* Effect.promise(() => fs.rm(path.join(superRepo, "sub"), { recursive: true }));
+        yield* Effect.promise(() => fs.rm(path.join(superRepo, ".gitmodules")));
+        yield* git(superRepo, ["rm", "--cached", "sub"]);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("D .gitmodules\nD  sub");
+
+        const core = yield* GitCore;
+        yield* core.discardFiles(superRepo, ["sub"]);
+
+        expect(existsSync(path.join(superRepo, "sub", "README.md"))).toBe(true);
+        expect(yield* git(superRepo, ["status", "--porcelain"])).toBe("D .gitmodules");
       }),
     );
   });

@@ -11,6 +11,11 @@ import { ModelSelection, ProviderStartOptions } from "./orchestration";
 
 const TrimmedNonEmptyStringSchema = TrimmedNonEmptyString;
 
+// Filesystem paths must keep their exact bytes: a name like `notes ` ends with a
+// significant space, so trimming it would make the server act on a different file.
+// Only the `cwd` wrapper is trimmed; the paths inside it are not.
+const GitFilePathSchema = Schema.String.check(Schema.isNonEmpty());
+
 // Domain Types
 
 export const GitStackedAction = Schema.Literals([
@@ -57,6 +62,22 @@ export type GitPullRequestMergeability = typeof GitPullRequestMergeability.Type;
 const GitPreparePullRequestThreadMode = Schema.Literals(["local", "worktree"]);
 const GitHandoffThreadMode = Schema.Literals(["local", "worktree"]);
 
+/**
+ * Local-only merge hint for the history branch list. `merged` means the branch tip is an
+ * ancestor of the default branch; `rebase-merged` means every commit is patch-equivalent
+ * to a commit there (a rebase or cherry-pick); `squash-merged` means merging the branch
+ * into the default would add nothing, because its changes already sit there (a squash
+ * merge); `unmerged` means none of these. Omitted unless the caller asked.
+ */
+export const GitBranchMergeState = Schema.Literals([
+  "merged",
+  "rebase-merged",
+  "squash-merged",
+  "unmerged",
+  "unknown",
+]);
+export type GitBranchMergeState = typeof GitBranchMergeState.Type;
+
 export const GitBranch = Schema.Struct({
   name: TrimmedNonEmptyStringSchema,
   isRemote: Schema.optional(Schema.Boolean),
@@ -74,6 +95,8 @@ export const GitBranch = Schema.Struct({
    * without any commit has none. Display only, for the history pane.
    */
   lastCommitAt: Schema.optional(Schema.String),
+  /** Set only when `listBranches` was asked for merge hints. */
+  mergeState: Schema.optional(GitBranchMergeState),
 });
 export type GitBranch = typeof GitBranch.Type;
 
@@ -300,6 +323,11 @@ export type GitRunStackedActionInput = typeof GitRunStackedActionInput.Type;
 
 export const GitListBranchesInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
+  /**
+   * Add local merge hints (`mergeState`). This runs `git cherry` and, for a branch that
+   * still looks unmerged, a local merge check, so only the history pane asks for it.
+   */
+  includeMergeState: Schema.optional(Schema.Boolean),
 });
 export type GitListBranchesInput = typeof GitListBranchesInput.Type;
 
@@ -663,15 +691,22 @@ export type GitInitInput = typeof GitInitInput.Type;
 
 export const GitStageFilesInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
-  paths: Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
+  paths: Schema.Array(GitFilePathSchema).check(Schema.isMinLength(1)),
 });
 export type GitStageFilesInput = typeof GitStageFilesInput.Type;
 
 export const GitUnstageFilesInput = Schema.Struct({
   cwd: TrimmedNonEmptyStringSchema,
-  paths: Schema.Array(TrimmedNonEmptyStringSchema).check(Schema.isMinLength(1)),
+  paths: Schema.Array(GitFilePathSchema).check(Schema.isMinLength(1)),
 });
 export type GitUnstageFilesInput = typeof GitUnstageFilesInput.Type;
+
+/**
+ * Discard all working-tree and index changes for the given paths: tracked files go back
+ * to HEAD, and paths that only exist in the index or the working tree are removed.
+ */
+export const GitDiscardFilesInput = GitStageFilesInput;
+export type GitDiscardFilesInput = typeof GitDiscardFilesInput.Type;
 
 // RPC Results
 
@@ -799,6 +834,9 @@ export type GitStageFilesResult = typeof GitStageFilesResult.Type;
 
 export const GitUnstageFilesResult = GitStageFilesResult;
 export type GitUnstageFilesResult = GitStageFilesResult;
+
+export const GitDiscardFilesResult = GitStageFilesResult;
+export type GitDiscardFilesResult = GitStageFilesResult;
 
 export const GitListBranchesResult = Schema.Struct({
   branches: Schema.Array(GitBranch),

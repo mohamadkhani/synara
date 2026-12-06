@@ -50,7 +50,10 @@ export const gitQueryKeys = {
   pullRequests: ["git", "pull-request"] as const,
   githubRepository: (cwd: string | null) => ["git", "github-repository", cwd] as const,
   status: (cwd: string | null) => ["git", "status", cwd] as const,
-  branches: (cwd: string | null) => ["git", "branches", cwd] as const,
+  branches: (cwd: string | null, includeMergeState = false) =>
+    includeMergeState
+      ? (["git", "branches", cwd, "merge-state"] as const)
+      : (["git", "branches", cwd] as const),
   recentCommits: (cwd: string | null, limit: number) =>
     ["git", "recent-commits", cwd, limit] as const,
   commitHistory: (
@@ -124,6 +127,7 @@ export const gitMutationKeys = {
   handoffThread: (cwd: string | null) => ["git", "mutation", "handoff-thread", cwd] as const,
   stageFiles: (cwd: string | null) => ["git", "mutation", "stage-files", cwd] as const,
   unstageFiles: (cwd: string | null) => ["git", "mutation", "unstage-files", cwd] as const,
+  discardFiles: (cwd: string | null) => ["git", "mutation", "discard-files", cwd] as const,
   checkoutCommit: (cwd: string | null) => ["git", "mutation", "checkout-commit", cwd] as const,
   checkoutRemoteBranch: (cwd: string | null) =>
     ["git", "mutation", "checkout-remote-branch", cwd] as const,
@@ -280,7 +284,6 @@ async function refreshGitAvailability(
     }),
     queryClient.invalidateQueries({
       queryKey: gitQueryKeys.branches(cwd),
-      exact: true,
       refetchType: "none",
     }),
     queryClient.invalidateQueries({
@@ -297,7 +300,10 @@ async function refreshGitAvailability(
       ? refetchFreshGitQueries(queryClient, gitQueryKeys.githubRepository(cwd))
       : undefined,
     refetchFreshGitQueries(queryClient, gitQueryKeys.status(cwd)),
-    refetchFreshGitQueries(queryClient, gitQueryKeys.branches(cwd)),
+    ...queryClient
+      .getQueryCache()
+      .findAll({ queryKey: gitQueryKeys.branches(cwd), type: "active" })
+      .map((query) => refetchFreshGitQueries(queryClient, query.queryKey)),
     ...queryClient
       .getQueryCache()
       .findAll({ queryKey: ["git", "recent-commits", cwd] as const, type: "active" })
@@ -733,13 +739,17 @@ export function gitCommitDiffQueryOptions(input: {
   });
 }
 
-export function gitBranchesQueryOptions(cwd: string | null) {
+export function gitBranchesQueryOptions(
+  cwd: string | null,
+  options?: { readonly includeMergeState?: boolean },
+) {
+  const includeMergeState = options?.includeMergeState === true;
   return queryOptions({
-    queryKey: gitQueryKeys.branches(cwd),
+    queryKey: gitQueryKeys.branches(cwd, includeMergeState),
     queryFn: async () => {
       const api = ensureNativeApi();
       if (!cwd) throw new Error("Git branches are unavailable.");
-      return api.git.listBranches({ cwd });
+      return api.git.listBranches(includeMergeState ? { cwd, includeMergeState: true } : { cwd });
     },
     enabled: cwd !== null,
     staleTime: GIT_BRANCHES_STALE_TIME_MS,
@@ -1021,6 +1031,30 @@ function makeGitMutationOptions<TArgs, TResult>(config: {
   });
 }
 
+// Every path mutation (stage, unstage, discard) shares the same shape: reject an
+// empty selection before the call, then invalidate the cwd. Only the key, the
+// message, and the one API call differ.
+function makeGitPathsMutationOptions(config: {
+  cwd: string | null;
+  queryClient: QueryClient;
+  mutationKey: readonly unknown[];
+  unavailableMessage: string;
+  emptySelectionMessage: string;
+  run: (api: NativeApi, cwd: string, paths: readonly string[]) => Promise<{ ok: boolean }>;
+}) {
+  return makeGitMutationOptions<readonly string[], { ok: boolean }>({
+    cwd: config.cwd,
+    queryClient: config.queryClient,
+    mutationKey: config.mutationKey,
+    unavailableMessage: config.unavailableMessage,
+    invalidate: "cwd",
+    run: (api, cwd, paths) => {
+      if (paths.length === 0) throw new Error(config.emptySelectionMessage);
+      return config.run(api, cwd, paths);
+    },
+  });
+}
+
 export function gitInitMutationOptions(input: { cwd: string | null; queryClient: QueryClient }) {
   return makeGitMutationOptions<void, void>({
     cwd: input.cwd,
@@ -1036,16 +1070,13 @@ export function gitStageFilesMutationOptions(input: {
   cwd: string | null;
   queryClient: QueryClient;
 }) {
-  return makeGitMutationOptions<readonly string[], { ok: boolean }>({
+  return makeGitPathsMutationOptions({
     cwd: input.cwd,
     queryClient: input.queryClient,
     mutationKey: gitMutationKeys.stageFiles(input.cwd),
     unavailableMessage: "Staging is unavailable.",
-    invalidate: "cwd",
-    run: (api, cwd, paths) => {
-      if (paths.length === 0) throw new Error("No files selected to stage.");
-      return api.git.stageFiles({ cwd, paths: [...paths] });
-    },
+    emptySelectionMessage: "No files selected to stage.",
+    run: (api, cwd, paths) => api.git.stageFiles({ cwd, paths: [...paths] }),
   });
 }
 
@@ -1053,16 +1084,27 @@ export function gitUnstageFilesMutationOptions(input: {
   cwd: string | null;
   queryClient: QueryClient;
 }) {
-  return makeGitMutationOptions<readonly string[], { ok: boolean }>({
+  return makeGitPathsMutationOptions({
     cwd: input.cwd,
     queryClient: input.queryClient,
     mutationKey: gitMutationKeys.unstageFiles(input.cwd),
     unavailableMessage: "Unstaging is unavailable.",
-    invalidate: "cwd",
-    run: (api, cwd, paths) => {
-      if (paths.length === 0) throw new Error("No files selected to unstage.");
-      return api.git.unstageFiles({ cwd, paths: [...paths] });
-    },
+    emptySelectionMessage: "No files selected to unstage.",
+    run: (api, cwd, paths) => api.git.unstageFiles({ cwd, paths: [...paths] }),
+  });
+}
+
+export function gitDiscardFilesMutationOptions(input: {
+  cwd: string | null;
+  queryClient: QueryClient;
+}) {
+  return makeGitPathsMutationOptions({
+    cwd: input.cwd,
+    queryClient: input.queryClient,
+    mutationKey: gitMutationKeys.discardFiles(input.cwd),
+    unavailableMessage: "Discarding changes is unavailable.",
+    emptySelectionMessage: "No files selected to discard.",
+    run: (api, cwd, paths) => api.git.discardFiles({ cwd, paths: [...paths] }),
   });
 }
 

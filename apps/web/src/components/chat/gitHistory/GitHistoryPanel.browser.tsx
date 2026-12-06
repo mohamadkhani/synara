@@ -13,6 +13,8 @@ import { page, userEvent } from "vitest/browser";
 import { render } from "vitest-browser-react";
 import { serverQueryKeys } from "~/lib/serverReactQuery";
 
+const clipboard = vi.hoisted(() => ({ copy: vi.fn() }));
+
 const harness = vi.hoisted(() => ({
   listBranches: vi.fn(),
   listCommitHistory: vi.fn(),
@@ -75,9 +77,15 @@ vi.mock("~/nativeApi", () => {
   return { readNativeApi: () => api, ensureNativeApi: () => api };
 });
 vi.mock("../../ui/toast", () => ({ toastManager: { add: harness.toastAdd } }));
+vi.mock("~/hooks/useCopyToClipboard", () => ({
+  copyTextToClipboard: clipboard.copy,
+  useCopyToClipboard: () => ({ copyToClipboard: clipboard.copy, isCopied: false }),
+}));
 
 import { GitHistoryPanel } from "./GitHistoryPanel";
+import { gitGraphLaneColor } from "./gitBranchColors";
 import { GIT_HISTORY_SELECTION_STORAGE_KEY } from "./gitHistorySelection";
+import { GIT_HISTORY_GROUP_BY_MERGE_STATE_STORAGE_KEY } from "./useGitHistoryBranchGrouping";
 import { GIT_GRAPH_LANE_WIDTH, GIT_GRAPH_ROW_HEIGHT } from "./gitGraphLayout";
 import { DEFAULT_TIMESTAMP_FORMAT } from "~/appSettings";
 import { formatHistoryTimestamp } from "~/timestampFormat";
@@ -144,10 +152,11 @@ interface BranchFixture {
   current?: boolean;
   isDefault?: boolean;
   lastCommitAt?: string;
+  mergeState?: "merged" | "rebase-merged" | "squash-merged" | "unmerged" | "unknown";
 }
 
 /** Replaces the branch list the panel reads, before it mounts. */
-function setBranches(branches: BranchFixture[]) {
+function setBranches(branches: BranchFixture[], remoteNames: string[] = ["origin"]) {
   harness.listBranches.mockResolvedValue({
     branches: branches.map((entry) => ({
       name: entry.name,
@@ -157,10 +166,11 @@ function setBranches(branches: BranchFixture[]) {
       isDefault: entry.isDefault === true,
       worktreePath: null,
       ...(entry.lastCommitAt ? { lastCommitAt: entry.lastCommitAt } : {}),
+      ...(entry.mergeState ? { mergeState: entry.mergeState } : {}),
     })),
     isRepo: true,
     hasOriginRemote: true,
-    remoteNames: ["origin"],
+    remoteNames,
   });
 }
 
@@ -244,6 +254,7 @@ beforeEach(async () => {
   harness.contextMenuShow.mockResolvedValue(undefined);
   harness.listWorktrees.mockResolvedValue({ worktrees: [] });
   harness.toastAdd.mockReset();
+  clipboard.copy.mockReset();
 });
 
 afterEach(() => {
@@ -252,6 +263,7 @@ afterEach(() => {
   localStorage.removeItem("synara:server-settings-migrated:v1");
   localStorage.removeItem("synara:app-settings:v1");
   localStorage.removeItem(GIT_HISTORY_SELECTION_STORAGE_KEY);
+  localStorage.removeItem(GIT_HISTORY_GROUP_BY_MERGE_STATE_STORAGE_KEY);
 });
 
 describe("GitHistoryPanel", () => {
@@ -301,6 +313,41 @@ describe("GitHistoryPanel", () => {
     );
   });
 
+  it("groups the commit copy actions in one row and runs a child from it", async () => {
+    harness.contextMenuShow.mockResolvedValue("copy-subject");
+    await mount();
+
+    await page.getByTitle("Add feature").click({ button: "right" });
+
+    const items = await vi.waitFor(() => {
+      const shown = harness.contextMenuShow.mock.calls.at(-1)?.[0] as
+        | readonly MenuItemLike[]
+        | undefined;
+      expect(shown).toBeDefined();
+      return shown!;
+    });
+    const copyRow = items.find((item) => item.id === "copy");
+    expect(copyRow?.separatorBefore).toBe(true);
+    expect(copyRow?.children?.map((child) => child.id)).toEqual(["copy-subject", "copy-sha"]);
+    expect(copyRow?.children?.every((child) => child.separatorBefore !== true)).toBe(true);
+    expect(items.some((item) => item.id === "copy-sha" || item.id === "copy-subject")).toBe(false);
+
+    await vi.waitFor(() => expect(clipboard.copy).toHaveBeenCalledWith(commit.subject, undefined));
+  });
+
+  it("copies the commit subject from the detail actions submenu", async () => {
+    await mount();
+
+    await page.getByTitle("Add feature").click();
+    await page.getByRole("button", { name: "Commit actions" }).click();
+    await page.getByRole("menuitem", { name: "Copy", exact: true }).hover();
+    const copySubject = page.getByRole("menuitem", { name: "Copy commit subject", exact: true });
+    await expect.element(copySubject).toBeVisible();
+    await copySubject.click();
+
+    await vi.waitFor(() => expect(clipboard.copy).toHaveBeenCalledWith(commit.subject, undefined));
+  });
+
   it("opens the delete dialog from a branch ref context menu", async () => {
     harness.contextMenuShow.mockResolvedValue("delete-branch");
     const screen = await mount();
@@ -338,9 +385,11 @@ describe("GitHistoryPanel", () => {
     });
     const screen = await mount();
 
-    const row = document.querySelector<HTMLElement>('button[title^="Improve project cache"]')!;
-    expect(row).not.toBeNull();
-    const subject = Array.from(row.querySelectorAll("span")).find(
+    const row = page.getByTitle(
+      "Improve project cache warmup and staged orchestration review fixes",
+    );
+    await expect.element(row).toBeVisible();
+    const subject = Array.from(row.element().querySelectorAll("span")).find(
       (span) =>
         span.textContent === "Improve project cache warmup and staged orchestration review fixes",
     )!;
@@ -348,6 +397,14 @@ describe("GitHistoryPanel", () => {
     // subject zero width or one glyph.
     expect(subject).not.toBeUndefined();
     expect(subject.getBoundingClientRect().width).toBeGreaterThan(120);
+    await screen.unmount();
+  });
+
+  it("fades the graph at the scroll edges instead of cutting the lanes", async () => {
+    const screen = await mount();
+
+    const scroller = document.querySelector<HTMLElement>("[data-git-history-scroll]")!;
+    expect(getComputedStyle(scroller).maskImage).toContain("linear-gradient");
     await screen.unmount();
   });
 
@@ -491,10 +548,27 @@ describe("GitHistoryPanel", () => {
         expect.objectContaining({ refs: ["main", "origin/main"] }),
       ),
     );
-    // The scope button names the first branch and counts the rest.
-    await vi.waitFor(() => expect(branchScopeText()).toBe("main+1"));
+    // The scope button names the first row and counts the rest. A local branch and its
+    // same-named remotes are one row, so `main` is not counted twice.
+    await vi.waitFor(() => expect(branchScopeText()).toBe("main"));
     await openBranchList();
-    await expect.element(page.getByText("2 of 24 in the graph")).toBeVisible();
+    await expect.element(page.getByText("1 of 24 in the graph")).toBeVisible();
+    await screen.unmount();
+  });
+
+  it("waits for the branch selection before the first history walk", async () => {
+    setBranches([
+      { name: "main", current: true, isDefault: true },
+      { name: "origin/main", isRemote: true, remoteName: "origin" },
+    ]);
+    harness.listCommitHistory.mockClear();
+    const screen = await mount();
+
+    await vi.waitFor(() => expect(harness.listCommitHistory).toHaveBeenCalled());
+    // The all-refs fallback never runs: the first walk already uses the smart selection.
+    expect(harness.listCommitHistory.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({ refs: ["main", "origin/main"] }),
+    );
     await screen.unmount();
   });
 
@@ -514,7 +588,7 @@ describe("GitHistoryPanel", () => {
         expect.objectContaining({ refs: ["feature/x", "main", "origin/main"] }),
       ),
     );
-    await vi.waitFor(() => expect(branchScopeText()).toContain("+2"));
+    await vi.waitFor(() => expect(branchScopeText()).toContain("+1"));
     await screen.unmount();
   });
 
@@ -544,11 +618,14 @@ describe("GitHistoryPanel", () => {
       { name: "main", current: true, isDefault: true },
       { name: "feature/x" },
       { name: "origin/main", isRemote: true, remoteName: "origin" },
+      { name: "origin/topic", isRemote: true, remoteName: "origin" },
     ]);
     const screen = await mount();
 
     await openBranchList();
-    await branchRow("origin/main");
+    // The paired `main` row and the remote-only row are both listed while the switch is on.
+    await branchRow("main");
+    await branchRow("origin/topic");
     await page.getByRole("switch", { name: "Show remote branches" }).click();
 
     await vi.waitFor(() =>
@@ -556,8 +633,9 @@ describe("GitHistoryPanel", () => {
         expect.objectContaining({ refs: ["main"], includeRemoteBranches: false }),
       ),
     );
+    await branchRow("main");
     await vi.waitFor(() =>
-      expect(document.querySelector('[data-branch-checklist-item="origin/main"]')).toBeNull(),
+      expect(document.querySelector('[data-branch-checklist-item="origin/topic"]')).toBeNull(),
     );
     await screen.unmount();
   });
@@ -587,21 +665,196 @@ describe("GitHistoryPanel", () => {
     await screen.unmount();
   });
 
-  it("lists local and remote branches under their own headings", async () => {
+  it("merges a local branch and its same-named remotes into one row", async () => {
+    setBranches(
+      [
+        { name: "main", current: true, isDefault: true },
+        { name: "origin/main", isRemote: true, remoteName: "origin" },
+        { name: "fork/main", isRemote: true, remoteName: "fork" },
+      ],
+      ["origin", "fork"],
+    );
+    const screen = await mount();
+
+    await openBranchList();
+    // One row, labelled with the local name; the remote refs are not listed separately.
+    expect(listedBranchNames()).toEqual(["main"]);
+    const row = await branchRow("main");
+    expect(row.textContent).toContain("main");
+    expect(row.textContent).not.toContain("origin/");
+    expect(row.textContent).not.toContain("fork/");
+    // Selecting the row walks the local branch and both remotes, so remote-only commits stay.
+    await vi.waitFor(() =>
+      expect(harness.listCommitHistory).toHaveBeenLastCalledWith(
+        expect.objectContaining({ refs: ["fork/main", "main", "origin/main"] }),
+      ),
+    );
+    await expect.element(page.getByText("1 of 24 in the graph")).toBeVisible();
+    await screen.unmount();
+  });
+
+  it("turns merge-state grouping off and keeps git's order below the pinned rows", async () => {
     setBranches([
       { name: "main", current: true, isDefault: true },
-      { name: "origin/main", isRemote: true, remoteName: "origin" },
+      { name: "feature/merged", mergeState: "merged" },
+      { name: "feature/open", mergeState: "unmerged" },
     ]);
     const screen = await mount();
 
     await openBranchList();
-    const remoteRow = await branchRow("origin/main");
-    const localRow = await branchRow("main");
-    // Each row sits in the section its heading names, and a remote row drops `origin/`.
-    expect(localRow.parentElement?.firstElementChild?.textContent).toBe("Local branches");
-    expect(remoteRow.parentElement?.firstElementChild?.textContent).toBe("Remote branches");
-    expect(remoteRow.textContent).toContain("main");
-    expect(remoteRow.textContent).not.toContain("origin/");
+    // Default: unmerged above merged, below the current/default row.
+    expect(listedBranchNames()).toEqual(["main", "feature/open", "feature/merged"]);
+    await page.getByRole("switch", { name: "Group by merge state" }).click();
+    await vi.waitFor(() =>
+      expect(listedBranchNames()).toEqual(["main", "feature/merged", "feature/open"]),
+    );
+    // The preference is global and persisted, not tied to the repository.
+    expect(localStorage.getItem(GIT_HISTORY_GROUP_BY_MERGE_STATE_STORAGE_KEY)).toBe("false");
+    await screen.unmount();
+  });
+
+  it("marks a branch junction with a dark centre in its dot", async () => {
+    const mergeSha = "a".repeat(40);
+    const leftSha = "b".repeat(40);
+    const plainSha = "c".repeat(40);
+    const rootSha = "d".repeat(40);
+    harness.listCommitHistory.mockResolvedValue({
+      commits: [
+        {
+          ...commit,
+          sha: mergeSha,
+          subject: "merge tip",
+          parents: [leftSha, plainSha],
+          refs: [],
+        },
+        { ...commit, sha: leftSha, subject: "left root", parents: [], refs: [] },
+        { ...commit, sha: plainSha, subject: "plain commit", parents: [rootSha], refs: [] },
+        { ...commit, sha: rootSha, subject: "right root", parents: [], refs: [] },
+      ],
+      hasMore: false,
+    });
+    const screen = await mount();
+
+    const mergeDot = `[data-git-graph-dot="${mergeSha}"]`;
+    await vi.waitFor(() => expect(document.querySelector(mergeDot)).not.toBeNull());
+    expect(document.querySelector(`[data-git-graph-dot-center="${mergeSha}"]`)).not.toBeNull();
+    const plainDot = `[data-git-graph-dot="${plainSha}"]`;
+    await vi.waitFor(() => expect(document.querySelector(plainDot)).not.toBeNull());
+    expect(document.querySelector(`[data-git-graph-dot-center="${plainSha}"]`)).toBeNull();
+    await screen.unmount();
+  });
+
+  it("keeps a one-parent tip plain when it joins an existing lane", async () => {
+    const qSha = "a".repeat(40);
+    const pSha = "b".repeat(40);
+    const rSha = "c".repeat(40);
+    harness.listCommitHistory.mockResolvedValue({
+      commits: [
+        { ...commit, sha: pSha, subject: "first tip", parents: [qSha], refs: [] },
+        { ...commit, sha: rSha, subject: "second tip", parents: [qSha], refs: [] },
+        { ...commit, sha: qSha, subject: "shared parent", parents: [], refs: [] },
+      ],
+      hasMore: false,
+    });
+    const screen = await mount();
+
+    for (const sha of [pSha, rSha]) {
+      const dot = `[data-git-graph-dot="${sha}"]`;
+      await vi.waitFor(() => expect(document.querySelector(dot)).not.toBeNull());
+      expect(document.querySelector(`[data-git-graph-dot-center="${sha}"]`)).toBeNull();
+    }
+    // The shared parent is a fork (two children), so it is a junction and gets the centre.
+    await vi.waitFor(() =>
+      expect(document.querySelector(`[data-git-graph-dot-center="${qSha}"]`)).not.toBeNull(),
+    );
+    await screen.unmount();
+  });
+
+  it("keeps the first parent edge on the commit's colour across a lane handoff", async () => {
+    const aSha = "a".repeat(40);
+    const bSha = "b".repeat(40);
+    const cSha = "c".repeat(40);
+    const dSha = "d".repeat(40);
+    const eSha = "e".repeat(40);
+    const fSha = "f".repeat(40);
+    harness.listCommitHistory.mockResolvedValue({
+      commits: [
+        { ...commit, sha: aSha, subject: "tip", parents: [bSha], refs: [] },
+        { ...commit, sha: bSha, subject: "branch", parents: [cSha, dSha], refs: [] },
+        { ...commit, sha: dSha, subject: "side", parents: [cSha], refs: [] },
+        { ...commit, sha: cSha, subject: "join", parents: [eSha], refs: [] },
+        { ...commit, sha: eSha, subject: "middle", parents: [fSha], refs: [] },
+        { ...commit, sha: fSha, subject: "root", parents: [], refs: [] },
+      ],
+      hasMore: false,
+    });
+    const screen = await mount();
+
+    const dDot = `[data-git-graph-dot="${dSha}"]`;
+    await vi.waitFor(() => expect(document.querySelector(dDot)).not.toBeNull());
+    // `d` sits on lane 1 (colour 1); its first parent `c` already waits on lane 0 (colour 0),
+    // so the edge down to it must keep `d`'s own colour, not the waiting lane's.
+    const parentEdge = document
+      .querySelector(dDot)
+      ?.closest("button")
+      ?.querySelector('[data-git-parent-edge="0"]');
+    expect(parentEdge?.getAttribute("stroke")).toBe(gitGraphLaneColor(1));
+    expect(parentEdge?.getAttribute("stroke")).not.toBe(gitGraphLaneColor(0));
+    await screen.unmount();
+  });
+
+  it("marks a lane handoff into the dot column as a junction", async () => {
+    const dSha = "d".repeat(40);
+    const eSha = "e".repeat(40);
+    const fSha = "f".repeat(40);
+    harness.listCommitHistory.mockResolvedValue({
+      commits: [
+        { ...commit, sha: dSha, subject: "merge", parents: [eSha, fSha], refs: [] },
+        { ...commit, sha: eSha, subject: "first parent", parents: [], refs: [] },
+        { ...commit, sha: fSha, subject: "second parent", parents: [], refs: [] },
+      ],
+      hasMore: false,
+    });
+    const screen = await mount();
+
+    // `e` is neither a merge nor a fork: the `f` lane shifts into the column `e` vacates.
+    const eDot = `[data-git-graph-dot="${eSha}"]`;
+    await vi.waitFor(() => expect(document.querySelector(eDot)).not.toBeNull());
+    expect(document.querySelector(`[data-git-graph-dot-center="${eSha}"]`)).not.toBeNull();
+    await screen.unmount();
+  });
+
+  it("uses the light theme background for the junction centre", async () => {
+    const root = document.documentElement;
+    const wasDark = root.classList.contains("dark");
+    root.classList.remove("dark");
+    const mergeSha = "a".repeat(40);
+    const leftSha = "b".repeat(40);
+    const rightSha = "c".repeat(40);
+    harness.listCommitHistory.mockResolvedValue({
+      commits: [
+        {
+          ...commit,
+          sha: mergeSha,
+          subject: "merge tip",
+          parents: [leftSha, rightSha],
+          refs: [],
+        },
+        { ...commit, sha: leftSha, subject: "left root", parents: [], refs: [] },
+        { ...commit, sha: rightSha, subject: "right root", parents: [], refs: [] },
+      ],
+      hasMore: false,
+    });
+    const screen = await mount();
+
+    const center = `[data-git-graph-dot-center="${mergeSha}"]`;
+    await vi.waitFor(() => expect(document.querySelector(center)).not.toBeNull());
+    const centerElement = document.querySelector<SVGCircleElement>(center)!;
+    expect(getComputedStyle(centerElement).fill).toBe("rgb(252, 252, 252)");
+    root.classList.add("dark");
+    expect(getComputedStyle(centerElement).fill).toBe("rgb(14, 14, 14)");
+    root.classList.remove("dark");
+    if (wasDark) root.classList.add("dark");
     await screen.unmount();
   });
 
@@ -684,13 +937,13 @@ describe("GitHistoryPanel", () => {
   it("offers neither push nor pull on a remote row", async () => {
     setBranches([
       { name: "main", current: true, isDefault: true },
-      { name: "origin/main", isRemote: true, remoteName: "origin" },
+      { name: "origin/feature/x", isRemote: true, remoteName: "origin" },
     ]);
     harness.contextMenuShow.mockResolvedValue(undefined);
     const screen = await mount();
 
     await openBranchList();
-    await rightClickBranchRow("origin/main");
+    await rightClickBranchRow("origin/feature/x");
 
     const ids = await vi.waitFor(() => {
       const items = harness.contextMenuShow.mock.calls.at(-1)?.[0] as
@@ -714,22 +967,23 @@ describe("GitHistoryPanel", () => {
     const screen = await mount();
 
     await openBranchList();
-    // The default selects main + origin/main; a1..a22 fill the budget of 24.
-    for (const name of added.slice(0, 22)) {
+    // The default selects the `main` row (which walks `origin/main` too); a1..a23 fill the
+    // budget of 24 rows.
+    for (const name of added.slice(0, 23)) {
       await page.getByRole("button", { name: `Toggle ${name} in the graph` }).click();
     }
     await expect
-      .element(page.getByRole("button", { name: "Toggle a22 in the graph" }))
+      .element(page.getByRole("button", { name: "Toggle a23 in the graph" }))
       .toHaveAttribute("aria-pressed", "true");
 
-    // The 25th add drops a22, the least relevant already-selected branch.
-    await page.getByRole("button", { name: "Toggle a23 in the graph" }).click();
+    // The 25th add drops a23, the least relevant already-selected row.
+    await page.getByRole("button", { name: "Toggle a24 in the graph" }).click();
 
     await vi.waitFor(async () =>
-      expect((await branchRow("a22")).textContent).toContain("removed · max 24"),
+      expect((await branchRow("a23")).textContent).toContain("removed · max 24"),
     );
     await expect
-      .element(page.getByRole("button", { name: "Toggle a23 in the graph" }))
+      .element(page.getByRole("button", { name: "Toggle a24 in the graph" }))
       .toHaveAttribute("aria-pressed", "true");
     await screen.unmount();
   });
@@ -761,7 +1015,7 @@ describe("GitHistoryPanel", () => {
     await expect
       .element(page.getByRole("button", { name: "Toggle feature/x in the graph" }))
       .toHaveAttribute("aria-pressed", "false");
-    await expect.element(page.getByText("2 of 24 in the graph")).toBeVisible();
+    await expect.element(page.getByText("1 of 24 in the graph")).toBeVisible();
     await expect.element(reset).toBeDisabled();
     await screen.unmount();
   });
@@ -913,8 +1167,8 @@ describe("GitHistoryPanel", () => {
   });
 
   it("keeps the header to one row and lists every branch in the branch list", async () => {
-    // 26 branches: the header never grows a chip row for them; the branch list is the
-    // vertical, scrolling list of all of them.
+    // 26 refs, but 25 rows: `main` and `origin/main` share theirs. The header never grows a
+    // chip row; the branch list is the vertical, scrolling list of every row.
     setBranches([
       { name: "main", current: true, isDefault: true },
       ...Array.from({ length: 24 }, (_value, index) => ({
@@ -933,7 +1187,40 @@ describe("GitHistoryPanel", () => {
     expect(header.getBoundingClientRect().height).toBeLessThan(2 * GIT_GRAPH_ROW_HEIGHT);
     await openBranchList();
     const checklist = document.querySelector('[role="group"][aria-label="Filter branches"]')!;
-    expect(checklist.querySelectorAll("[data-branch-checklist-item]").length).toBe(26);
+    expect(checklist.querySelectorAll("[data-branch-checklist-item]").length).toBe(25);
+    await screen.unmount();
+  });
+
+  it("lists unmerged branches first and labels each merge state", async () => {
+    setBranches([
+      { name: "main", current: true, isDefault: true, mergeState: "merged" },
+      { name: "done", mergeState: "merged" },
+      { name: "rebased", mergeState: "rebase-merged" },
+      { name: "squashed", mergeState: "squash-merged" },
+      { name: "waiting", mergeState: "unmerged" },
+      { name: "unread", mergeState: "unknown" },
+    ]);
+    const screen = await mount();
+
+    await openBranchList();
+
+    // Current first, then unmerged, then the state that could not be read, then merged,
+    // rebased, and squashed branches in git's order.
+    expect(listedBranchNames()).toEqual([
+      "main",
+      "waiting",
+      "unread",
+      "done",
+      "rebased",
+      "squashed",
+    ]);
+    expect((await branchRow("waiting")).textContent).toContain("Unmerged");
+    expect((await branchRow("rebased")).textContent).toContain("Rebased");
+    expect((await branchRow("squashed")).textContent).toContain("Squashed");
+    expect((await branchRow("done")).textContent).toContain("Merged");
+    // The default branch is the baseline, so it carries no status word of its own.
+    expect((await branchRow("main")).textContent).not.toContain("Merged");
+
     await screen.unmount();
   });
 
@@ -1065,6 +1352,72 @@ describe("GitHistoryPanel", () => {
     await staged.click();
     await expect.element(staged).toHaveAttribute("aria-checked", "true");
     await expect.element(unstaged).toHaveAttribute("aria-checked", "false");
+    await screen.unmount();
+  });
+
+  it("keeps the working-tree dashed link through stash rows", async () => {
+    harness.workingTreeDiffStats.mockResolvedValue({ additions: 2, deletions: 1, fileCount: 1 });
+    harness.stashList.mockResolvedValue({
+      stashes: [
+        {
+          stashRef: "stash@{0}",
+          message: "wip",
+          sha: "e".repeat(40),
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    });
+    harness.listCommitHistory.mockResolvedValue({
+      commits: [
+        {
+          ...commit,
+          refs: [
+            { name: "HEAD", kind: "head", checkedOut: false },
+            { name: "main", kind: "branch", checkedOut: true },
+          ],
+        },
+      ],
+      hasMore: false,
+    });
+    const screen = await mount();
+
+    await expect.element(page.getByTitle("stash@{0}: wip")).toBeVisible();
+    // One continuous path over the whole list, not a segment per row: the dash phase and
+    // the stash icon cannot cut it.
+    const link = document.querySelector<SVGPathElement>("[data-git-working-tree-link]");
+    expect(link).not.toBeNull();
+    expect(document.querySelectorAll("[data-git-working-tree-link]").length).toBe(1);
+    // Measure the rendered geometry instead of recomputing the overlay's constants, so a
+    // padding or inset mismatch between the rows and the overlay fails here.
+    await vi.waitFor(() => {
+      const overlay = link!.ownerSVGElement;
+      const workingDot = document.querySelector<SVGCircleElement>("[data-git-working-tree-dot]");
+      const headDot = document.querySelector<SVGCircleElement>(
+        `[data-git-graph-dot="${commit.sha}"]`,
+      );
+      expect(overlay).not.toBeNull();
+      expect(workingDot).not.toBeNull();
+      expect(headDot).not.toBeNull();
+
+      const overlayRect = overlay!.getBoundingClientRect();
+      const workingRect = workingDot!.getBoundingClientRect();
+      const headRect = headDot!.getBoundingClientRect();
+      const workingRadius = Number(workingDot!.getAttribute("r"));
+      const headRadius = Number(headDot!.getAttribute("r"));
+      const x = workingRect.left + workingRect.width / 2 - overlayRect.left;
+      const startY = workingRect.top + workingRect.height / 2 - overlayRect.top + workingRadius;
+      const endY = headRect.top + headRect.height / 2 - overlayRect.top - headRadius;
+
+      const numbers = (link!.getAttribute("d") ?? "").match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+      expect(numbers).toHaveLength(4);
+      const [lineX, lineStartY, lineEndX, lineEndY] = numbers;
+      const headX = headRect.left + headRect.width / 2 - overlayRect.left;
+      expect(Math.abs(headX - x)).toBeLessThanOrEqual(0.75);
+      expect(Math.abs(lineX! - x)).toBeLessThanOrEqual(0.75);
+      expect(Math.abs(lineEndX! - x)).toBeLessThanOrEqual(0.75);
+      expect(Math.abs(lineStartY! - startY)).toBeLessThanOrEqual(0.75);
+      expect(Math.abs(lineEndY! - endY)).toBeLessThanOrEqual(0.75);
+    });
     await screen.unmount();
   });
 
@@ -1379,6 +1732,7 @@ describe("GitHistoryPanel", () => {
 
 interface MenuItemLike {
   id: string;
+  separatorBefore?: boolean;
   children?: readonly MenuItemLike[];
 }
 
